@@ -1,0 +1,392 @@
+# Builds an app from the private source and publishes it as the update installed programs read (this repository's release
+# `updates`). Started by hand only, by someone with write access here. See README.md for the secrets.
+#
+# Everything a run shows is public. So: build output is hidden (quiet.sh), nothing is cached, and no artifact is used: the files
+# go to a draft release of the private repository. With "test", they stay there and nothing else changes. With "publish", the
+# version is committed and tagged in the private repository, the draft becomes its release, and the installer (and the
+# server package) is copied here, the update manifests last.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: App
+        type: choice
+        options: [pme-local, pme-caisse, price-checker]
+        required: true
+      bump:
+        description: Version increment
+        type: choice
+        options: [patch, minor, major]
+        required: true
+      mode:
+        description: "test: build only. publish: customers receive it"
+        type: choice
+        options: [test, publish]
+        default: test
+        required: true
+
+run-name: "${{ inputs.mode }} · ${{ inputs.app }} · ${{ inputs.bump }}"
+
+permissions:
+  contents: read
+
+# TechPOS and TechPOS Caisse share version files: one at a time.
+concurrency:
+  group: release-${{ inputs.app == 'price-checker' && 'price-checker' || 'app' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  APP: ${{ inputs.app }}
+  APP_DIR: ${{ inputs.app == 'price-checker' && 'price-checker' || 'app' }}
+  PRODUCT: ${{ inputs.app == 'pme-local' && 'TechPOS' || inputs.app == 'pme-caisse' && 'TechPOS-Caisse' || 'Price-Checker' }}
+  SOURCE_REPO: mouradsme/REA-pme
+  DRAFT: ci-${{ github.run_id }}
+  DOWNLOAD_BASE: https://github.com/mouradsme/techpos-updates/releases/download/updates
+  # The public half of the signing key, the one inside the installed programs. Changing it cuts them off from updates.
+  PME_UPDATE_PUBKEY: dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA0Mzk1NkNBNjZBQzZEOEUKUldTT2JheG15bFk1QkRkMEtFbXBxcTdBQk1rYi9sMXdvTjZTcnZXRWRDNnhBdmV4ZTRJL0VSWUQK
+
+jobs:
+  prepare:
+    name: Version and notes
+    if: github.repository == 'mouradsme/techpos-updates' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release
+    outputs:
+      sha: ${{ steps.version.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      name: ${{ steps.version.outputs.name }}
+      android: ${{ steps.secrets.outputs.android }}
+    steps:
+      - name: Check the secrets
+        id: secrets
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          PME_CAISSE_ACTIVATION_API_KEY: ${{ secrets.PME_CAISSE_ACTIVATION_API_KEY }}
+          PME_CAISSE_ACTIVATION_LICENSE_SECRET: ${{ secrets.PME_CAISSE_ACTIVATION_LICENSE_SECRET }}
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          needed="SOURCE_TOKEN TAURI_SIGNING_PRIVATE_KEY"
+          if [ "$APP" = pme-caisse ]; then needed="$needed PME_CAISSE_ACTIVATION_API_KEY PME_CAISSE_ACTIVATION_LICENSE_SECRET"; fi
+          missing=""
+          for name in $needed; do [ -n "${!name}" ] || missing="$missing $name"; done
+          if [ -n "$missing" ]; then echo "::error::Missing secrets in the environment \"release\":$missing (see README.md)"; exit 1; fi
+          if [ -n "$ANDROID_KEYSTORE" ]; then echo 'android=["release","debug"]' >> "$GITHUB_OUTPUT"
+          else echo 'android=["debug"]' >> "$GITHUB_OUTPUT"; echo "::warning::No ANDROID_KEYSTORE secret: no release APK."; fi
+
+      - uses: actions/checkout@v7
+        with: { path: ci, persist-credentials: false }
+      - uses: ./ci/.github/actions/source
+        with: { token: "${{ secrets.SOURCE_TOKEN }}", ref: master, app: "${{ inputs.app }}", bump: "${{ inputs.bump }}" }
+
+      - name: Version
+        id: version
+        run: |
+          cat "$RUNNER_TEMP/version.txt" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git -C src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Draft in the private repository
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          gh release view "$DRAFT" -R "$SOURCE_REPO" > /dev/null 2>&1 || gh release create "$DRAFT" -R "$SOURCE_REPO" --draft \
+            --target "${{ steps.version.outputs.sha }}" --title "[${{ inputs.mode }}] ${{ steps.version.outputs.name }} ${{ steps.version.outputs.version }}" \
+            --notes-file "$RUNNER_TEMP/notes.md" > /dev/null
+          echo "Draft $DRAFT ready"
+
+  windows:
+    name: Windows installer
+    needs: prepare
+    runs-on: windows-latest
+    environment: release
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with: { path: ci, persist-credentials: false }
+      - uses: ./ci/.github/actions/source
+        with: { token: "${{ secrets.SOURCE_TOKEN }}", ref: "${{ needs.prepare.outputs.sha }}", app: "${{ inputs.app }}", bump: "${{ inputs.bump }}" }
+
+      - name: Tools and dependencies
+        working-directory: src/${{ env.APP_DIR }}
+        run: |
+          quiet() { bash "$GITHUB_WORKSPACE/ci/.github/scripts/quiet.sh" "$@"; }
+          quiet rust rustup toolchain install stable --profile minimal
+          rustup default stable > /dev/null 2>&1
+          quiet pnpm npm install -g pnpm@11
+          quiet dependencies pnpm install --frozen-lockfile
+
+      # Compiled in: where the program finds its updates and, for TechPOS Caisse, its own activation.
+      - name: Build
+        working-directory: src/${{ env.APP_DIR }}
+        env:
+          CAISSE_API_KEY: ${{ inputs.app == 'pme-caisse' && secrets.PME_CAISSE_ACTIVATION_API_KEY || '' }}
+          CAISSE_LICENSE_SECRET: ${{ inputs.app == 'pme-caisse' && secrets.PME_CAISSE_ACTIVATION_LICENSE_SECRET || '' }}
+        run: |
+          script=tauri
+          if [ "$APP" = price-checker ]; then export PRICE_CHECKER_UPDATE_MANIFEST_URL="$DOWNLOAD_BASE/$APP-stable.json"
+          else export PME_CLIENT_UPDATE_MANIFEST_URL="$DOWNLOAD_BASE/$APP-stable.json"; fi
+          if [ "$APP" = pme-caisse ]; then
+            script=tauri:caisse
+            export PME_CAISSE_ACTIVATION_API_KEY="$CAISSE_API_KEY" PME_CAISSE_ACTIVATION_LICENSE_SECRET="$CAISSE_LICENSE_SECRET"
+          fi
+          bash "$GITHUB_WORKSPACE/ci/.github/scripts/quiet.sh" build pnpm "$script" build --bundles nsis
+
+      - name: Sign
+        working-directory: src/${{ env.APP_DIR }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          out="$RUNNER_TEMP/dist"; mkdir -p "$out"
+          built=$(ls src-tauri/target/release/bundle/nsis/*_"$VERSION"_*-setup.exe | head -n 1)
+          [ -f "$built" ] || { echo "::error::No installer for $VERSION"; exit 1; }
+          bash "$GITHUB_WORKSPACE/ci/.github/scripts/quiet.sh" sign pnpm exec tauri signer sign --app-version "$VERSION" "$built"
+          name="$(basename "$built" | tr ' ' '-')"
+          cp "$built" "$out/$name"; cp "$built.sig" "$out/$name.sig"
+          node "$GITHUB_WORKSPACE/ci/.github/scripts/manifest.mjs" client "$VERSION" "$out/$name" "$out/$APP-stable.json"
+
+      - name: Send to the private draft
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: gh release upload "$DRAFT" -R "$SOURCE_REPO" --clobber "$RUNNER_TEMP"/dist/*
+
+      - name: Send the logs of a failure to the private draft
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: gh release upload "$DRAFT" -R "$SOURCE_REPO" --clobber "$RUNNER_TEMP"/logs/*.txt
+
+  # The Linux server of customers with a VPS. Ubuntu 22.04: runs on any system with glibc 2.35 or later.
+  server:
+    name: Linux server
+    needs: prepare
+    if: inputs.app == 'pme-local'
+    runs-on: ubuntu-22.04
+    environment: release
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { path: ci, persist-credentials: false }
+      - uses: ./ci/.github/actions/source
+        with: { token: "${{ secrets.SOURCE_TOKEN }}", ref: "${{ needs.prepare.outputs.sha }}", app: "${{ inputs.app }}", bump: "${{ inputs.bump }}" }
+
+      - name: Tools and dependencies
+        working-directory: src/app
+        run: |
+          quiet() { bash "$GITHUB_WORKSPACE/ci/.github/scripts/quiet.sh" "$@"; }
+          quiet rust rustup toolchain install stable --profile minimal
+          rustup default stable > /dev/null 2>&1
+          quiet libraries sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends libssl-dev pkg-config'
+          quiet pnpm npm install -g pnpm@11
+          quiet dependencies pnpm install --frozen-lockfile
+
+      - name: Build
+        working-directory: src/app
+        run: PME_UPDATE_MANIFEST_URL="$DOWNLOAD_BASE/pme-server-stable.json" bash "$GITHUB_WORKSPACE/ci/.github/scripts/quiet.sh" build pnpm run build:server
+
+      - name: Package and sign
+        working-directory: src
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          pkg="$RUNNER_TEMP/pkg"; out="$RUNNER_TEMP/dist"; mkdir -p "$pkg" "$out"
+          cp app/src-tauri/target/release/pme-server "$pkg/"
+          cp -r app/dist "$pkg/dist"
+          cp -r ETATS "$pkg/ETATS"
+          for file in install.sh pme-update-guard pme-server.service pme-server.caddy pme-server.env README.md; do cp "deploy/linux/$file" "$pkg/"; done
+          chmod 0755 "$pkg/pme-server" "$pkg/install.sh" "$pkg/pme-update-guard"
+          built="$("$pkg/pme-server" --version | awk '{print $NF}')"
+          [ "$built" = "$VERSION" ] || { echo "::error::The program says $built, not $VERSION"; exit 1; }
+          name="pme-server-$VERSION-linux-x86_64.tar.gz"
+          tar -czf "$out/$name" --owner=0 --group=0 --numeric-owner -C "$pkg" .
+          (cd app && bash "$GITHUB_WORKSPACE/ci/.github/scripts/quiet.sh" sign pnpm exec tauri signer sign "$out/$name")
+          node "$GITHUB_WORKSPACE/ci/.github/scripts/manifest.mjs" server "$VERSION" "$out/$name" "$out/pme-server-stable.json"
+
+      - name: Send to the private draft
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: gh release upload "$DRAFT" -R "$SOURCE_REPO" --clobber "$RUNNER_TEMP"/dist/*
+
+      - name: Send the logs of a failure to the private draft
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: gh release upload "$DRAFT" -R "$SOURCE_REPO" --clobber "$RUNNER_TEMP"/logs/*.txt
+
+  # Attached to the private release only, as before.
+  android:
+    name: Android
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(needs.prepare.outputs.android) }}
+    runs-on: ubuntu-latest
+    environment: release
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { path: ci, persist-credentials: false }
+      - uses: ./ci/.github/actions/source
+        with: { token: "${{ secrets.SOURCE_TOKEN }}", ref: "${{ needs.prepare.outputs.sha }}", app: "${{ inputs.app }}", bump: "${{ inputs.bump }}" }
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: '21' }
+
+      - name: Tools and dependencies
+        working-directory: src/${{ env.APP_DIR }}
+        run: |
+          quiet() { bash "$GITHUB_WORKSPACE/ci/.github/scripts/quiet.sh" "$@"; }
+          quiet rust rustup toolchain install stable --profile minimal --target aarch64-linux-android,armv7-linux-androideabi
+          rustup default stable > /dev/null 2>&1
+          quiet pnpm npm install -g pnpm@11
+          quiet dependencies pnpm install --frozen-lockfile
+
+      - name: Build
+        working-directory: src/${{ env.APP_DIR }}
+        env:
+          CAISSE_API_KEY: ${{ inputs.app == 'pme-caisse' && secrets.PME_CAISSE_ACTIVATION_API_KEY || '' }}
+          CAISSE_LICENSE_SECRET: ${{ inputs.app == 'pme-caisse' && secrets.PME_CAISSE_ACTIVATION_LICENSE_SECRET || '' }}
+        run: |
+          quiet() { bash "$GITHUB_WORKSPACE/ci/.github/scripts/quiet.sh" "$@"; }
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          flags=(--apk --target aarch64 --target armv7)
+          if [ "$VARIANT" = debug ]; then flags+=(--debug); else flags+=(--aab); fi
+          case "$APP" in
+            price-checker) quiet build pnpm tauri android build "${flags[@]}" ;;
+            pme-local) quiet build node scripts/build-android.mjs "${flags[@]}" ;;
+            pme-caisse)
+              export PME_CAISSE_ACTIVATION_API_KEY="$CAISSE_API_KEY" PME_CAISSE_ACTIVATION_LICENSE_SECRET="$CAISSE_LICENSE_SECRET"
+              rm -rf src-tauri/gen/android && quiet build node scripts/build-android.mjs --caisse "${flags[@]}" ;;
+          esac
+
+      - name: Collect the debug APK
+        if: matrix.variant == 'debug'
+        run: |
+          out="$RUNNER_TEMP/dist"; mkdir -p "$out"
+          built=$(find "src/$APP_DIR/src-tauri/gen/android/app/build/outputs/apk" -name '*-debug.apk' | head -n 1)
+          [ -f "$built" ] || { echo "::error::No debug APK was built"; exit 1; }
+          cp "$built" "$out/${PRODUCT}_${VERSION}_android-debug.apk"
+
+      - name: Sign the release APK and App Bundle
+        if: matrix.variant == 'release'
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          quiet() { bash "$GITHUB_WORKSPACE/ci/.github/scripts/quiet.sh" "$@"; }
+          out="$RUNNER_TEMP/dist"; mkdir -p "$out"
+          jks="$RUNNER_TEMP/release.jks"; trap 'rm -f "$jks"' EXIT
+          echo "$ANDROID_KEYSTORE" | base64 --decode > "$jks"
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          outputs="src/$APP_DIR/src-tauri/gen/android/app/build/outputs"
+          unsigned=$(find "$outputs/apk" -name '*-release-unsigned.apk' | head -n 1)
+          bundle=$(find "$outputs/bundle" -name '*-release.aab' | head -n 1)
+          [ -f "$unsigned" ] && [ -f "$bundle" ] || { echo "::error::No release APK or App Bundle was built"; exit 1; }
+          apk="$out/${PRODUCT}_${VERSION}_android.apk"; aab="$out/${PRODUCT}_${VERSION}_android.aab"
+          quiet align "$tools/zipalign" -p -f 4 "$unsigned" "$RUNNER_TEMP/aligned.apk"
+          quiet sign-apk "$tools/apksigner" sign --ks "$jks" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --key-pass env:ANDROID_KEY_PASSWORD --v4-signing-enabled false --out "$apk" "$RUNNER_TEMP/aligned.apk"
+          quiet verify-apk "$tools/apksigner" verify "$apk"
+          quiet sign-aab jarsigner -keystore "$jks" -storepass:env ANDROID_KEYSTORE_PASSWORD -keypass:env ANDROID_KEY_PASSWORD \
+            -signedjar "$aab" "$bundle" "$ANDROID_KEY_ALIAS"
+          # An unsigned bundle also exits with 0: read the verdict.
+          jarsigner -verify "$aab" > "$RUNNER_TEMP/verify.txt" 2>&1 || true
+          grep -q "jar verified" "$RUNNER_TEMP/verify.txt" || { echo "::error::The App Bundle is not signed"; exit 1; }
+
+      - name: Send to the private draft
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: gh release upload "$DRAFT" -R "$SOURCE_REPO" --clobber "$RUNNER_TEMP"/dist/*
+
+      - name: Send the logs of a failure to the private draft
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: gh release upload "$DRAFT" -R "$SOURCE_REPO" --clobber "$RUNNER_TEMP"/logs/*.txt
+
+  finish:
+    name: ${{ inputs.mode == 'publish' && 'Publish' || 'Check the files (nothing published)' }}
+    needs: [prepare, windows, server, android]
+    if: always() && needs.prepare.result == 'success' && needs.windows.result == 'success' && (needs.server.result == 'success' || (inputs.app != 'pme-local' && needs.server.result == 'skipped')) && needs.android.result == 'success'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      TITLE: ${{ needs.prepare.outputs.name }} ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { path: ci, persist-credentials: false }
+
+      - name: Check the files and their signatures
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          files="$RUNNER_TEMP/files"; mkdir -p "$files"
+          gh release download "$DRAFT" -R "$SOURCE_REPO" -D "$files"
+          rm -f "$files"/log-*.txt "$files/SHA256SUMS.txt"
+          node ci/.github/scripts/verify.mjs "$files" "$VERSION"
+          [ -f "$files/$APP-stable.json" ] || { echo "::error::No $APP-stable.json"; exit 1; }
+          if [ "$APP" = pme-local ] && [ ! -f "$files/pme-server-stable.json" ]; then echo "::error::No pme-server-stable.json"; exit 1; fi
+          (cd "$files" && sha256sum -- * > SHA256SUMS.txt)
+          gh release upload "$DRAFT" -R "$SOURCE_REPO" --clobber "$files/SHA256SUMS.txt"
+
+      - name: Test finished
+        if: inputs.mode != 'publish'
+        run: |
+          echo "Test build of $TITLE: the files are in the draft $DRAFT of the private repository. Nothing was published." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: ./ci/.github/actions/source
+        if: inputs.mode == 'publish'
+        with: { token: "${{ secrets.SOURCE_TOKEN }}", ref: "${{ needs.prepare.outputs.sha }}", app: "${{ inputs.app }}", bump: "${{ inputs.bump }}" }
+
+      # Refused if master moved during the build: nothing is published then, run again.
+      - name: Commit and tag the version in the private repository
+        if: inputs.mode == 'publish'
+        working-directory: src
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898283+github-actions[bot]@users.noreply.github.com'
+          git config credential.helper '!f() { echo username=x-access-token; echo "password=$SOURCE_TOKEN"; }; f'
+          git add -A
+          git commit -q -m "chore(release): $TITLE"
+          git tag -a "$TAG" -m "$TITLE"
+          git push -q --atomic origin HEAD:refs/heads/master "refs/tags/$TAG"
+
+      - name: Publish the private release
+        if: inputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: gh release edit "$DRAFT" -R "$SOURCE_REPO" --tag "$TAG" --title "$TITLE" --draft=false > /dev/null
+
+      # Packages first, manifests last: no program finds a version it cannot download.
+      - name: Publish the update
+        if: inputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/files"
+          shopt -s nullglob
+          gh release upload updates -R "$GITHUB_REPOSITORY" --clobber *-setup.exe *-setup.exe.sig *.tar.gz *.tar.gz.sig
+          gh release upload updates -R "$GITHUB_REPOSITORY" --clobber *-stable.json
+          echo "$TITLE is published." | tee -a "$GITHUB_STEP_SUMMARY"

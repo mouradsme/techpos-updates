@@ -1,0 +1,27 @@
+name: Private source
+description: Checks out the private source in src/, at one commit, and writes the next version in it. The token is not kept.
+inputs:
+  token: { description: SOURCE_TOKEN, required: true }
+  ref: { description: Branch or commit, required: true }
+  app: { description: The app, required: true }
+  bump: { description: "major, minor or patch", required: true }
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: ${{ env.SOURCE_REPO }}
+        ref: ${{ inputs.ref }}
+        token: ${{ inputs.token }}
+        path: src
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '24'
+        package-manager-cache: false
+    - shell: bash
+      working-directory: src
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: bash ../ci/.github/scripts/version.sh "${{ inputs.app }}" "${{ inputs.bump }}"
