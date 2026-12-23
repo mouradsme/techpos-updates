@@ -1,0 +1,13 @@
+# Checks that GitHub starts jobs for this repository. Builds and publishes nothing.
+name: Runner check
+on: workflow_dispatch
+permissions: {}
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 2
+    steps:
+      - run: echo "The runner started."
